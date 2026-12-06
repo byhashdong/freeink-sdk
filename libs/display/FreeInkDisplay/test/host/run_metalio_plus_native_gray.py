@@ -144,6 +144,9 @@ int main(){
  events.clear();assert(!d.commitGrayscale16(bw.data())&&events=="+-");
  powerReady=true;events.clear();d.display(bus,bw.data(),nullptr,RefreshMode::Fast,false);
  assert(events=="+CW-"&&d.displayCommitted());
+ events.clear();d.deepSleep(bus);assert(events.empty()&&d.displayCommitted());
+ // A cancelled grayscale transaction conservatively restores sleep cleanup.
+ assert(d.beginGrayscale16());d.cancelGrayscale16();
  events.clear();d.deepSleep(bus);assert(events=="+CW-"&&d.displayCommitted());
  for(void* p:allocations)std::free(p);
 }

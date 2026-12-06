@@ -19,6 +19,7 @@ struct EpdBus {};
 enum class RefreshMode {Full,Half,Fast};
 enum class Draw {Gc16Reinforced,Gc16All,Clean,Tuned,TunedClean};
 static bool g_started=true,g_basePending,g_resyncPending,g_firstFrameAllPixels,g_glassMatchesFront=true;
+static bool g_sleepFrameClean;
 static unsigned changed,calls;
 static Draw last;
 static uint32_t expandFrame(const uint8_t*) {return changed;}

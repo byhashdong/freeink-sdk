@@ -8,6 +8,7 @@ a=s.index("enum class Draw")
 b=s.index("}  // namespace",a)
 c=s.index("void EpdiyDriver::deepSleep(")
 d=s.index("void EpdiyDriver::display(",c)
+e=s.index("void EpdiyDriver::copyGrayscaleLsb(",d)
 code=r"""
 #include <cassert>
 #include <cstdint>
@@ -16,6 +17,9 @@ code=r"""
 using EpdWaveform=int;
 static int g_hl,MY_WAVEFORM,fastWave;
 static bool g_started=true,g_glassMatchesFront=true,g_resyncPending,g_deepInk,powerGood=true;
+static bool g_sleepFrameClean=false,g_basePending,g_firstFrameAllPixels;
+enum class RefreshMode {Full,Half,Fast};
+static uint32_t expandFrame(const uint8_t*) {return 1;}
 static std::string calls;
 static const EpdWaveform* selected;
 enum EpdDrawError {EPD_DRAW_SUCCESS=0, EPD_DRAW_EMPTY_LINE_QUEUE=1, FAILED=2};
@@ -36,8 +40,9 @@ static EpdDrawError epd_hl_update_screen_from_white(int*,int,int){assert(selecte
 static EpdDrawError epd_clear_checked(){calls+='C';return clearError;}
 static int epd_last_leading_skip(){return 0;}
 struct EpdBus {};
-struct EpdiyDriver {void deepSleep(EpdBus&); void cancelGrayscale16() {}};
-"""+s[a:b]+s[c:d]+r"""
+static unsigned cancellations;
+struct EpdiyDriver {void deepSleep(EpdBus&); void requestResync(uint8_t); void skipInitialResync(); void display(EpdBus&,const uint8_t*,const uint8_t*,RefreshMode,bool); void cancelGrayscale16() {++cancellations;}};
+"""+s[a:b]+s[s.index("void EpdiyDriver::requestResync("):e]+r"""
 int main(){
  EpdBus bus; EpdiyDriver driver;
  driver.deepSleep(bus);assert(calls=="+CR-" && g_glassMatchesFront);
@@ -49,7 +54,33 @@ int main(){
  assert(calls=="+C-" && !g_glassMatchesFront);
  calls.clear();g_glassMatchesFront=true;clearError=EPD_DRAW_SUCCESS;drawError=FAILED;driver.deepSleep(bus);
  assert(calls=="+CR-" && !g_glassMatchesFront);
- puts("Sleep uses checked clear then full GC16 from white; invalid frames and failures handled");
+ // Exercise the actual display -> drawFront -> sleep path.
+ drawError=EPD_DRAW_SUCCESS;clearError=EPD_DRAW_SUCCESS;g_resyncPending=false;
+ uint8_t fb=0;
+ calls.clear();driver.display(bus,&fb,nullptr,RefreshMode::Full,true);
+ assert(calls=="+CR-" && g_sleepFrameClean);
+ unsigned before=cancellations;calls.clear();driver.deepSleep(bus);
+ assert(calls.empty() && cancellations==before+1);
+ driver.requestResync(1);calls.clear();driver.deepSleep(bus);
+ assert(calls=="+CR-");g_resyncPending=false;
+ for (auto mode : {RefreshMode::Fast,RefreshMode::Half}) {
+  calls.clear();driver.display(bus,&fb,nullptr,mode,true);
+  assert(calls=="+D-" && !g_sleepFrameClean);
+  calls.clear();driver.deepSleep(bus);assert(calls=="+CR-");
+ }
+ // Even a grayscale draw using Clean cannot satisfy the plain-frame policy.
+ drawFront(Draw::Clean);assert(!g_sleepFrameClean);
+ calls.clear();driver.deepSleep(bus);assert(calls=="+CR-");
+ driver.display(bus,&fb,nullptr,RefreshMode::Full,true);
+ drawError=FAILED;driver.display(bus,&fb,nullptr,RefreshMode::Full,true);
+ assert(!g_sleepFrameClean && !g_glassMatchesFront);
+ calls.clear();driver.deepSleep(bus);assert(calls.empty());
+ drawError=EPD_DRAW_SUCCESS;g_resyncPending=false;
+ driver.display(bus,&fb,nullptr,RefreshMode::Full,true);
+ powerGood=false;driver.display(bus,&fb,nullptr,RefreshMode::Full,true);
+ assert(!g_sleepFrameClean && !g_glassMatchesFront);
+ calls.clear();driver.deepSleep(bus);assert(calls.empty());
+ puts("Sleep skips only a successful plain clean; other waveforms, failures and power faults retain safe handling");
 }
 """
 with tempfile.TemporaryDirectory(prefix="epdiy-sleep-") as tmp:

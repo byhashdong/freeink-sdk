@@ -45,6 +45,8 @@ bool g_firstFrameAllPixels = false;
 // False after a failed draw: the glass then differs from the front buffer, so
 // an unchanged next frame must still be drawn.
 bool g_glassMatchesFront = false;
+// Only a successful plain B/W clean satisfies the final sleep cleanup.
+bool g_sleepFrameClean = false;
 // A grayscale base staged by displayGrayscaleBase() and not drawn yet, and the
 // refresh mode it asked for.
 bool g_basePending = false;
@@ -122,7 +124,8 @@ bool overlayGray() {
       if (((l | m) & mask) == 0) continue;
       const uint8_t level = (m & mask) && !(l & mask) ? kGrayLight : kGrayDark;
       uint8_t& pair = px[bit / 2];
-      pair = (bit & 1) ? static_cast<uint8_t>((pair & 0x0F) | (level << 4)) : static_cast<uint8_t>((pair & 0xF0) | level);
+      pair =
+          (bit & 1) ? static_cast<uint8_t>((pair & 0x0F) | (level << 4)) : static_cast<uint8_t>((pair & 0xF0) | level);
     }
   }
   return any;
@@ -147,13 +150,14 @@ bool g_deepInk = false;
 // How a frame reaches the glass.
 enum class Draw : uint8_t {
   Gc16Reinforced,  // trimmed transitions with gentle black/white same-color reinforcement
-  Gc16All,      // every pixel, unchanged ones included: cleans residue, flashes
-  Clean,        // black/white clear cycles, then every pixel from white (vendor's deep clean)
-  Tuned,        // calibration table: changed pixels cleared to white, then driven to their level
-  TunedClean,   // clear cycles, then every pixel from white with the calibration table
+  Gc16All,         // every pixel, unchanged ones included: cleans residue, flashes
+  Clean,           // black/white clear cycles, then every pixel from white (vendor's deep clean)
+  Tuned,           // calibration table: changed pixels cleared to white, then driven to their level
+  TunedClean,      // clear cycles, then every pixel from white with the calibration table
 };
 
 void drawFront(Draw how) {
+  g_sleepFrameClean = false;
   const int64_t startUs = esp_timer_get_time();
   epd_poweron();
   if (!metalioplus::panelPowerGood()) {
@@ -171,7 +175,7 @@ void drawFront(Draw how) {
   if ((how == Draw::Tuned || how == Draw::TunedClean) && my_waveform_tuned()) waveform = my_waveform_tuned();
 #endif
   epd_hl_waveform(&g_hl, waveform);
-  const auto run = [&]() -> enum EpdDrawError {
+  const auto run = [&]()->enum EpdDrawError {
     switch (how) {
       case Draw::Tuned:
         return epd_hl_update_screen_full(&g_hl, MODE_GC16, temperature);
@@ -204,8 +208,7 @@ void drawFront(Draw how) {
   // EPDiy advises against, so they are dropped after every frame.
   epd_poweroff();
   static const char* const kDrawNames[] = {"GC16 reinforced", "GC16 all", "clean", "tuned", "tuned clean"};
-  LOG_INF(TAG, "%s frame: %lld ms waveform=%s skipped=%d result=0x%x",
-          kDrawNames[static_cast<uint8_t>(how)],
+  LOG_INF(TAG, "%s frame: %lld ms waveform=%s skipped=%d result=0x%x", kDrawNames[static_cast<uint8_t>(how)],
           static_cast<long long>((esp_timer_get_time() - startUs) / 1000),
           how == Draw::Gc16Reinforced && fast ? "trimmed" : "full", epd_last_leading_skip(),
           static_cast<unsigned>(err));
@@ -229,6 +232,8 @@ PanelGeometry EpdiyDriver::geometry() const {
 void EpdiyDriver::begin(EpdBus& bus) {
   (void)bus;
   if (g_started) return;
+  g_sleepFrameClean = false;
+  g_glassMatchesFront = false;
   const auto geom = geometry();
   const size_t nativeBytes = geom.bufferSize * 4;
   // Own the high-level buffers so allocation failure returns safely instead of asserting.
@@ -292,8 +297,9 @@ void EpdiyDriver::deepSleep(EpdBus& bus) {
   (void)bus;
   if (!g_started) return;
   cancelGrayscale16();
-  // Match wake's clear and full GC16 redraw, using the completed sleep image.
-  if (g_glassMatchesFront) drawFront(Draw::Clean);
+  // A completed plain Full already performed this exact cleanup. Other
+  // waveforms (including grayscale) still need the final clean of the image.
+  if (g_glassMatchesFront && (!g_sleepFrameClean || g_resyncPending)) drawFront(Draw::Clean);
 }
 
 void EpdiyDriver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) {
@@ -316,6 +322,7 @@ void EpdiyDriver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, R
   }
 
   drawFront(how);
+  g_sleepFrameClean = g_glassMatchesFront && how == Draw::Clean;
 }
 
 void EpdiyDriver::copyGrayscaleLsb(EpdBus& bus, const uint8_t* lsb) {
@@ -369,6 +376,7 @@ void EpdiyDriver::displayGrayscaleBase(EpdBus& bus, const uint8_t* fb, RefreshMo
   (void)turnOff;
   if (!g_started || !fb) return;
   expandFrame(fb);
+  g_sleepFrameClean = false;
   g_basePending = true;
   g_baseMode = fallback;
   // Until displayGray() draws it, the glass no longer matches the front buffer.
@@ -377,6 +385,7 @@ void EpdiyDriver::displayGrayscaleBase(EpdBus& bus, const uint8_t* fb, RefreshMo
 
 uint8_t* EpdiyDriver::beginGrayscale16() {
   if (!g_started || g_nativeGrayActive) return nullptr;
+  g_sleepFrameClean = false;
   g_nativeGrayActive = true;
   g_basePending = false;
   // The renderer and EPDiy both use low nibble first, with 0 black and 15 white.
